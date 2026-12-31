@@ -41,8 +41,11 @@ for other global, cross-app config going forward, not just this one case.
 
 | Module                        | Stack            | Used by |
 |--------------------------------|-------------------|---------|
-| `clist_kvstore_auth.sync`      | Flask + requests  | pastebin, survey, localrss_reader, discussions |
+| `clist_kvstore_auth.sync`      | Flask + requests  | pastebin, survey, localrss_reader, discussions, latex_compile, server_status |
 | `clist_kvstore_auth.asyncio`   | FastAPI + httpx   | annotations, opml2json |
+| `clist_kvstore_auth.service_token` | any sync app (stdlib + PyJWT) | pastebin (first) — see "Service tokens" below |
+| `clist_kvstore_auth.safe_fetch`, `.issuer_keys` | stdlib | internal: key fetching for `sync` and `service_token` |
+| `clist_kvstore_auth.identity`  | —                 | `Identity` / `qualified_id`, shared by all of the above |
 
 (`collab` is Node/Hocuspocus — out of scope for this package; it gets a
 hand-mirrored JS implementation of the same contract in its own `auth.js`,
@@ -128,3 +131,60 @@ call out that narrowing explicitly when Pattern B lands there.
 
 This is also meant as the standing convention for future global,
 cross-app config of this shape — not a one-off for this package.
+
+## Service tokens (spec v1.0, added 2026-12-30)
+
+Implements the CList service-authentication spec
+(https://clist.mooc.ca/docs/service-authentication.md): a client trades
+its kvstore login token at `POST {issuer}/auth/token` for a 600-second
+ES256 `at+jwt` token whose `aud` names exactly one service.
+
+```python
+from clist_kvstore_auth.service_token import (
+    is_service_token, verify_service_token, trusted_issuers, WWW_AUTHENTICATE)
+
+verify_service_token(authorization, service_origin, *, trust, issuers=())
+    -> (Identity, None) | (None, (body: dict, 401))
+    # service_origin: this service's canonical https origin (the expected aud).
+    # trust: "allowlist" (issuers must list iss; refused before any fetch)
+    #        or "open". Services that store data SHOULD use "allowlist" (spec 5).
+    # Raises ValueError if service_origin or trust is misconfigured.
+
+is_service_token(authorization) -> bool    # unverified typ check, for dispatch only
+trusted_issuers() -> tuple                 # ALLOWED_KVSTORE_URLS, else KVSTORE_URL;
+                                           # non-canonical entries dropped
+WWW_AUTHENTICATE                           # send on a service-token 401 (spec 11.1)
+```
+
+Keys come from `{iss}/.well-known/oauth-authorization-server` →
+`jwks_uri` (same origin, metadata `issuer` must equal `iss`). Never put a
+service token in a URL (spec 6.6).
+
+**This narrows `ALLOWED_KVSTORE_URLS` again, for service tokens only:** for
+a service using `trust="allowlist"`, it now also decides which issuers'
+service tokens are accepted. Login (session) tokens are still verified
+open to any issuer, as described above.
+
+## Safe key fetching (2026-12-30)
+
+`iss` comes from a token nobody has verified yet, so fetching its keys
+must not let a stranger make the service call arbitrary addresses. All
+key fetches (session JWKS too, not just service tokens) go through
+`safe_fetch` (spec 8): https only; `iss` must be a canonical origin;
+every resolved address must be public, and the connection goes to the
+checked address; no redirects; 5 s timeout; 64 KiB cap; bounded cache
+(64 issuers, 10 min) with failures cached for 60 s; an unknown `kid`
+refetches at most once a minute.
+
+Behaviour change for the session path: a login token whose `iss` isn't a
+canonical public https origin (e.g. `http://kvstore:5000`) is now refused
+instead of fetched.
+
+## Tests
+
+```bash
+docker run --rm -v /srv/shared/clist-kvstore-auth:/pkg:ro -w /pkg \
+  -e PYTHONDONTWRITEBYTECODE=1 pastebin-pastebin \
+  python -m unittest discover -s tests
+```
+(Mount at `/pkg`, not `/lib` — `/lib` hides the image's system libraries.)

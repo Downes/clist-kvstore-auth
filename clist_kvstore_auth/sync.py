@@ -55,14 +55,25 @@
 #      `username in ADMIN_USERNAMES` check.
 #   5. Update that app's CLAUDE.md "Auth" / "Owner enforcement" sections.
 
+#
+# Key fetching (2026-12-30): JWKS are fetched through safe_fetch (spec
+# section 8), not PyJWKClient: `iss` comes from an unverified token, so it
+# must be a canonical https origin on a public address, with no redirects,
+# a 5 s deadline, a 64 KiB cap and a bounded cache. Before this, a forged
+# token could make the service request any address, internal ones included.
+#
+# Service tokens (typ at+jwt) are checked by service_token.verify_service_token,
+# not here; this function still refuses them (PyJWT rejects their `aud`).
+
 import os
-from dataclasses import dataclass
-from urllib.parse import urlparse
 
 import jwt
 import requests
-from jwt import PyJWKClient
-from jwt.exceptions import ExpiredSignatureError, PyJWKClientError, PyJWTError
+from jwt.exceptions import ExpiredSignatureError, PyJWTError
+
+from . import issuer_keys
+from .identity import Identity, qualified_id
+from .safe_fetch import FetchError, canonical_origin
 
 # Every failure returns ({"error": ...}, 401) in this same shape, but the
 # *text* is chosen per failure mode so a user sees something actionable
@@ -78,30 +89,7 @@ _MSG_KEY_MISMATCH = (
 )
 _MSG_EXPIRED = "Your session has expired. Please log in again."
 _MSG_INVALID = "Invalid or expired token. Please log in again."
-
-
-@dataclass(frozen=True)
-class Identity:
-    username: str      # bare `sub` claim — display only, never an ownership key
-    iss: str            # issuer URL that actually signed/vouched for this token
-    qualified_id: str   # "did:web:<host-from-iss>:users:<username>" — THE
-                         # ownership/authorship key
-
-
-_jwks_clients: dict[str, PyJWKClient] = {}  # iss -> cached client, no allowlist gate
-
-
-def _get_jwks_client(iss: str) -> PyJWKClient:
-    client = _jwks_clients.get(iss)
-    if client is None:
-        client = PyJWKClient(f"{iss.rstrip('/')}/.well-known/jwks.json")
-        _jwks_clients[iss] = client
-    return client
-
-
-def qualified_id(iss: str, username: str) -> str:
-    host = urlparse(iss).hostname or iss
-    return f"did:web:{host}:users:{username}"
+_MSG_KEYS_UNAVAILABLE = "Your session's account server could not be reached to verify it."
 
 
 def _is_jwt(token: str) -> bool:
@@ -130,15 +118,19 @@ def verify_token(authorization, default_kvstore_url, timeout=5.0):
         except PyJWTError:
             return None, ({"error": _MSG_INVALID}, 401)
         iss = unverified.get("iss")
-        if not iss:
+        if canonical_origin(iss) != iss:
             return None, ({"error": _MSG_INVALID}, 401)
         try:
-            jwks_client = _get_jwks_client(iss)
-            signing_key = jwks_client.get_signing_key_from_jwt(token)
-        except PyJWKClientError:
+            kid = jwt.get_unverified_header(token).get("kid")
+            signing_key = issuer_keys.signing_key("session", iss, kid)
+        except issuer_keys.UnknownKey:
             return None, ({"error": _MSG_KEY_MISMATCH}, 401)
+        except FetchError:
+            return None, ({"error": _MSG_KEYS_UNAVAILABLE}, 401)
+        except PyJWTError:
+            return None, ({"error": _MSG_INVALID}, 401)
         try:
-            payload = jwt.decode(token, signing_key.key, algorithms=["ES256"], issuer=iss)
+            payload = jwt.decode(token, signing_key, algorithms=["ES256"], issuer=iss)
         except ExpiredSignatureError:
             return None, ({"error": _MSG_EXPIRED}, 401)
         except PyJWTError:

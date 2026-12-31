@@ -44,6 +44,7 @@ for other global, cross-app config going forward, not just this one case.
 | `clist_kvstore_auth.sync`      | Flask + requests  | pastebin, survey, localrss_reader, discussions, latex_compile, server_status |
 | `clist_kvstore_auth.asyncio`   | FastAPI + httpx   | annotations, opml2json |
 | `clist_kvstore_auth.service_token` | any sync app (stdlib + PyJWT) | pastebin (first) — see "Service tokens" below |
+| `clist_kvstore_auth.issuer_trust` | any sync app (stdlib) | pastebin (first) — see "Trusted issuers from host agreements" below |
 | `clist_kvstore_auth.safe_fetch`, `.issuer_keys` | stdlib | internal: key fetching for `sync` and `service_token` |
 | `clist_kvstore_auth.identity`  | —                 | `Identity` / `qualified_id`, shared by all of the above |
 
@@ -164,6 +165,34 @@ service token in a URL (spec 6.6).
 a service using `trust="allowlist"`, it now also decides which issuers'
 service tokens are accepted. Login (session) tokens are still verified
 open to any issuer, as described above.
+
+## Trusted issuers from host agreements (2026-12-31)
+
+Draft addition to the spec (CList `docs/host-agreements.md` §5.3.4): a
+service trusts its home issuer plus every issuer the home issuer accepts.
+
+```python
+from clist_kvstore_auth.issuer_trust import IssuerTrust
+
+TRUST = IssuerTrust.from_env()       # once, at import
+verify_service_token(auth, origin, trust="allowlist", issuers=TRUST.issuers())
+# also use TRUST.issuers() for the discovery document's `issuers` and
+# RFC 9728 `authorization_servers`, so what is advertised is what is accepted
+```
+
+trusted = `KVSTORE_URL` (home, never excludable) + the home's `accepts` +
+`ALLOWED_KVSTORE_URLS` (local additions) − `EXCLUDED_KVSTORE_URLS`.
+
+- The home's `/.well-known/clist-service.json` is read via `safe_fetch`
+  at most every 10 minutes; later refreshes run in a background thread.
+- A failed or malformed read retries after 60 s; the last good `accepts`
+  is kept for 24 hours, then dropped until a read succeeds.
+- No host-agreements entry (an older kvstore) means no agreements.
+  Invalid `accepts` entries are dropped; at most 100 are used.
+- Grants no admin rights: `is_admin()` is unchanged.
+
+The per-process state assumes one worker process (or accepts that each
+worker refreshes on its own schedule).
 
 ## Safe key fetching (2026-12-30)
 

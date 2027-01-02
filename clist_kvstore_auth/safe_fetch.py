@@ -18,6 +18,7 @@
 import http.client
 import ipaddress
 import json
+import re
 import socket
 import ssl
 import threading
@@ -27,6 +28,7 @@ from urllib.parse import urlsplit
 
 TIMEOUT = 5.0
 MAX_BYTES = 64 * 1024
+_HOST_CHARS = re.compile(r"^[a-z0-9.-]+$")
 
 
 class FetchError(Exception):
@@ -47,6 +49,10 @@ def canonical_origin(value):
     if parts.scheme != "https" or not parts.hostname:
         return None
     if parts.username is not None or parts.password is not None:
+        return None
+    # A host name is letters, digits, dots and hyphens; no percent escapes
+    # or other characters a URL parser might pass through.
+    if not _HOST_CHARS.match(parts.hostname):
         return None
     if parts.path or parts.query or parts.fragment or "#" in value or "?" in value:
         return None

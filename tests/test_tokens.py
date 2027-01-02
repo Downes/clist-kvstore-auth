@@ -3,7 +3,7 @@
 # key fetcher and DNS resolver are replaced with fakes.
 #
 # Run (any image with PyJWT[crypto] and requests, e.g. pastebin's):
-#   docker run --rm -v /srv/shared/clist-kvstore-auth:/lib:ro -w /lib \
+#   docker run --rm -v /srv/shared/clist-kvstore-auth:/pkg:ro -w /pkg \
 #     -e PYTHONDONTWRITEBYTECODE=1 pastebin-pastebin python -m unittest discover -s tests
 
 import json
@@ -374,7 +374,9 @@ class SafeFetchRefusals(unittest.TestCase):
         good = ("https://a.example", "https://a.example:8443")
         bad = ("https://a.example/", "https://A.example", "https://a.example:443",
                "http://a.example", "https://a.example?x", "https://a.example#f",
-               "https://u@a.example", "https://a.example:99999", None, 5, "")
+               "https://u@a.example", "https://a.example:99999", None, 5, "",
+               "https://a.example%2F", "https://a%2ea.example", "https://a_b.example",
+               "https://a example")
         for v in good:
             self.assertEqual(safe_fetch.canonical_origin(v), v)
         for v in bad:

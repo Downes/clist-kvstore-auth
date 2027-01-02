@@ -45,7 +45,8 @@ for other global, cross-app config going forward, not just this one case.
 | `clist_kvstore_auth.asyncio`   | FastAPI + httpx   | annotations, opml2json |
 | `clist_kvstore_auth.service_token` | any sync app (stdlib + PyJWT) | pastebin (first) — see "Service tokens" below |
 | `clist_kvstore_auth.issuer_trust` | any sync app (stdlib) | pastebin (first) — see "Trusted issuers from host agreements" below |
-| `clist_kvstore_auth.safe_fetch`, `.issuer_keys` | stdlib | internal: key fetching for `sync` and `service_token` |
+| `clist_kvstore_auth.signed_request` | any sync app (stdlib + cryptography) | kvstore (first, H7) — see "Signed requests" below |
+| `clist_kvstore_auth.safe_fetch`, `.issuer_keys` | stdlib | internal: key fetching for `sync`, `service_token` and `signed_request` |
 | `clist_kvstore_auth.identity`  | —                 | `Identity` / `qualified_id`, shared by all of the above |
 
 (`collab` is Node/Hocuspocus — out of scope for this package; it gets a
@@ -193,6 +194,52 @@ trusted = `KVSTORE_URL` (home, never excludable) + the home's `accepts` +
 
 The per-process state assumes one worker process (or accepts that each
 worker refreshes on its own schedule).
+
+## Signed requests (spec section 7, added 2027-01-01)
+
+RFC 9421 HTTP Message Signatures with label `clist`, made with an Ed25519
+key named by a DID URL (`keyid`): a `did:key` (service key or shared
+identity, decoded locally) or a key linked to a `did:web` identity (spec
+7.5, document fetched via `safe_fetch` after issuer trust).
+
+```python
+from clist_kvstore_auth.signed_request import (
+    is_signed_request, verify_signed_request, request_target,
+    SqliteNonceStore, ACCEPT_SIGNATURE)
+
+NONCES = SqliteNonceStore(os.path.join(DATA_DIR, "nonces.db"))
+
+if is_signed_request(request.headers):
+    identity, err = verify_signed_request(
+        request.method, SERVICE_ORIGIN, request_target(request.environ),
+        request.headers, request.get_data(), nonce_store=NONCES,
+        trust="allowlist", issuers=TRUST.issuers(), key_users=True)
+    # 401 -> send Accept-Signature: ACCEPT_SIGNATURE; 403 final; 503 retry later
+```
+
+- Returns `(SignedIdentity, None)` or `(None, ({"error": ...}, status))`.
+  `SignedIdentity` starts with the same three fields as `Identity`
+  (`username`, `iss`, `qualified_id`), so ownership code keyed on
+  `qualified_id` works for both. `qualified_id` is the DID; `iss` is
+  `None` for a `did:key`; `key_user` is True for a `did:key`.
+- **Covered headers.** `identity.covered` lists what the signature
+  covers. A route that decides anything from another header MUST refuse
+  the request unless that header is in `covered` (spec 7.1).
+- **Target URI** is `SERVICE_ORIGIN` + the raw request target. Pass
+  `request_target(request.environ)` (gunicorn's `RAW_URI`); never
+  `request.full_path`, which appends `?` even without a query. Proxies
+  may change Host and scheme but not the path or query.
+- **Replay store.** `SqliteNonceStore(path)`: one file shared by every
+  worker that opens it; the primary key makes check-and-record atomic;
+  expired pairs pruned once a minute. A store error refuses the request
+  (503). `MemoryNonceStore` is for tests and single-process use only.
+- `key_users=False` refuses `did:key` identities with 403.
+- `resolve_key(keyid, trust=, issuers=, key_users=)` is exposed for
+  WebSocket authentication (spec 11.2), which checks keys the same way.
+- CORS is the app's or Caddy's job: allow request headers `Signature`,
+  `Signature-Input`, `Content-Digest`; expose `WWW-Authenticate`,
+  `Accept-Signature`, `Retry-After`; never `Allow-Credentials`. Never log
+  the `Signature` header.
 
 ## Safe key fetching (2026-12-30)
 
